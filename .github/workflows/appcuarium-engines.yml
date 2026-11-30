@@ -1,0 +1,397 @@
+# Streamer's engines (Appcuarium): Liquidsoap built for macOS (Apple Silicon and Intel) from a tag of this fork, its
+# libraries bundled beside it so the folder runs wherever it is put, and upstream's own Linux and Windows packages of the
+# same version published again next to them. Everything lands on one release of this fork, appcuarium-<tag>.
+#
+#   gh workflow run appcuarium-engines.yml -f tag=v2.3.3     builds the fork's tag v2.3.3 into release appcuarium-v2.3.3
+#   git push origin appcuarium-v2.3.3                         builds that tag itself into release appcuarium-v2.3.3
+#
+# The macOS steps are the native build's (FFmpeg 7.1.1 built for the engine, Liquidsoap through opam in standalone
+# mode, the program and its libraries bundled relocatably), with libx264 added, since the radio encodes with it.
+name: appcuarium engines
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Liquidsoap tag of this fork to build (e.g. v2.3.3)"
+        required: true
+        default: v2.3.3
+        type: string
+  push:
+    tags:
+      - "appcuarium-*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: appcuarium-engines-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: release
+    runs-on: ubuntu-latest
+    outputs:
+      src_tag: ${{ steps.tags.outputs.src_tag }}
+      upstream_tag: ${{ steps.tags.outputs.upstream_tag }}
+      release_tag: ${{ steps.tags.outputs.release_tag }}
+      version: ${{ steps.tags.outputs.version }}
+      sha: ${{ steps.tags.outputs.sha }}
+    steps:
+      - name: Tags
+        id: tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = push ]; then
+            src_tag="$REF_NAME"; release_tag="$REF_NAME"; upstream_tag="${REF_NAME#appcuarium-}"
+          else
+            src_tag="$INPUT_TAG"; release_tag="appcuarium-$INPUT_TAG"; upstream_tag="$INPUT_TAG"
+          fi
+          version="${upstream_tag#v}"
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$src_tag" --jq .sha)"
+          {
+            echo "src_tag=$src_tag"; echo "release_tag=$release_tag"; echo "upstream_tag=$upstream_tag"
+            echo "version=$version"; echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+          echo "source $src_tag ($sha), upstream $upstream_tag, release $release_tag, version $version"
+      - name: Release (created if absent)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL: ${{ steps.tags.outputs.release_tag }}
+          SRC: ${{ steps.tags.outputs.src_tag }}
+          SHA: ${{ steps.tags.outputs.sha }}
+          VERSION: ${{ steps.tags.outputs.version }}
+          UP: ${{ steps.tags.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$REL" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release $REL exists"
+          else
+            notes="Liquidsoap $VERSION as Appcuarium Streamer installs it.
+
+          - liquidsoap-$VERSION-macos-arm64.tar.gz, liquidsoap-$VERSION-macos-x86_64.tar.gz: built on GitHub's Mac machines from this fork's tag $SRC ($SHA), FFmpeg 7.1.1 and their libraries bundled beside the program (see SOURCE.txt inside).
+          - The .deb, .apk and Windows .zip files: savonet's own packages of $UP, unchanged, from https://github.com/savonet/liquidsoap/releases/tag/$UP; SHA256SUMS lists their checksums; read NOTICE.txt about the Windows .zip.
+
+          Liquidsoap is free software under the GNU GPL version 2 or later; its source is this repository at $SRC."
+            gh release create "$REL" --repo "$GITHUB_REPOSITORY" --target "$SHA" \
+              --title "Streamer engines: Liquidsoap $VERSION" --notes "$notes"
+          fi
+
+  macos:
+    name: macos-${{ matrix.arch }}
+    needs: release
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-14
+          - arch: x86_64
+            runner: macos-15-intel
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.release.outputs.version }}
+      SRC_TAG: ${{ needs.release.outputs.src_tag }}
+      SRC_SHA: ${{ needs.release.outputs.sha }}
+      REL: ${{ needs.release.outputs.release_tag }}
+      FFMPEG_VERSION: 7.1.1
+      FFMPEG_SHA256: 733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1
+      OCAML_COMPILER: ocaml-base-compiler.4.14.2
+      OCAML_FFMPEG: ffmpeg.1.2.8
+      OPAMROOT: /Users/runner/.opam
+      FFMPEG_PREFIX: /Users/runner/engine-ffmpeg
+      OPAMYES: "1"
+      OPAMCOLOR: never
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+    steps:
+      - name: Source at ${{ needs.release.outputs.src_tag }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.src_tag }}
+          path: src
+
+      - name: Homebrew packages
+        run: |
+          set -euo pipefail
+          # a Homebrew FFmpeg would put its own headers in the compiler's way
+          brew uninstall --ignore-dependencies ffmpeg 2>/dev/null || true
+          command -v pkg-config >/dev/null || brew install pkgconf
+          brew install opam nasm opus lame flac libogg x264 dylibbundler
+          echo "BREW=$(brew --prefix)" >> "$GITHUB_ENV"
+          brew list --versions opam opus lame flac libogg x264 dylibbundler
+          sw_vers; uname -m; sysctl -n hw.ncpu
+
+      - name: Cache (opam switch, FFmpeg)
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /Users/runner/.opam
+            /Users/runner/engine-ffmpeg
+          key: appcuarium-engines-${{ matrix.arch }}-${{ matrix.runner }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            appcuarium-engines-${{ matrix.arch }}-${{ matrix.runner }}-v1-
+
+      - name: FFmpeg ${{ env.FFMPEG_VERSION }}
+        run: |
+          set -euo pipefail
+          # the native build's FFmpeg (engine/mac/build-ffmpeg.sh) plus libx264 (GPL, as Liquidsoap itself),
+          # the encoder radio.liq streams with, and a few more picture decoders
+          flags=(
+            --prefix="$FFMPEG_PREFIX"
+            --enable-shared --disable-static
+            --disable-programs --disable-doc --disable-debug
+            --disable-autodetect
+            --enable-gpl
+            --enable-videotoolbox --enable-audiotoolbox --enable-zlib --enable-securetransport
+            --enable-libopus --enable-libx264
+            --disable-everything
+            --enable-encoder=libx264,h264_videotoolbox,aac,libopus,png,mjpeg,pcm_s16le
+            --enable-decoder=mp3,mp3float,flac,aac,aac_fixed,alac,vorbis,opus,libopus,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be,png,mjpeg,webp,gif,bmp,h264
+            --enable-demuxer=mp3,flac,aac,mov,ogg,wav,aiff,image2,png_pipe,jpeg_pipe,webp_pipe,gif_pipe,bmp_pipe,gif,matroska,flv,rtsp,rtp,sdp
+            --enable-muxer=flv,rtsp,rtp,mp4,mov,matroska,null,image2,wav,adts,ogg,opus
+            --enable-parser=mpegaudio,flac,aac,opus,vorbis,png,mjpeg,webp,gif,bmp,h264
+            --enable-protocol=file,pipe,rtmp,rtmps,tcp,udp,rtp,tls,http,https
+            --enable-bsf=aac_adtstoasc,h264_mp4toannexb,extract_extradata
+            --enable-filter=aresample,scale,format,null,anull,aformat,volume,setpts,asetpts,fps,buffer,buffersink,abuffer,abuffersink
+            --enable-swscale --enable-swresample
+          )
+          stamp="$FFMPEG_VERSION $(uname -m) ${flags[*]}"
+          if [ -f "$FFMPEG_PREFIX/.stamp" ] && [ "$(cat "$FFMPEG_PREFIX/.stamp")" = "$stamp" ]; then
+            echo "FFmpeg $FFMPEG_VERSION from the cache"; exit 0
+          fi
+          work="$RUNNER_TEMP/ffmpeg-build"; mkdir -p "$work"; cd "$work"
+          curl -fsSL -o ffmpeg.tar.xz "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz"
+          echo "$FFMPEG_SHA256  ffmpeg.tar.xz" | shasum -a 256 -c -
+          tar -xf ffmpeg.tar.xz; cd "ffmpeg-$FFMPEG_VERSION"
+          PKG_CONFIG_PATH="$BREW/lib/pkgconfig" ./configure "${flags[@]}" || { tail -60 ffbuild/config.log; exit 1; }
+          make -j"$(sysctl -n hw.ncpu)" >"$work/make.log" 2>&1 || { tail -80 "$work/make.log"; exit 1; }
+          rm -rf "$FFMPEG_PREFIX"
+          make install >/dev/null
+          echo "$stamp" > "$FFMPEG_PREFIX/.stamp"
+          # an FFmpeg rebuilt means the OCaml bindings and Liquidsoap are built again against it
+          if [ -d "$OPAMROOT/default" ]; then
+            eval "$(opam env --root="$OPAMROOT" --switch=default)"
+            opam remove -y ffmpeg-avutil || true
+          fi
+          ls -l "$FFMPEG_PREFIX/lib"
+
+      - name: Liquidsoap ${{ needs.release.outputs.src_tag }} through opam
+        run: |
+          set -euo pipefail
+          if [ ! -d "$OPAMROOT/default" ]; then
+            opam init --bare --no-setup --disable-completion --disable-sandboxing -y
+            opam switch create default "$OCAML_COMPILER" -y
+          fi
+          opam option --global depext=false
+          eval "$(opam env --switch=default)"
+          export PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig:$BREW/lib/pkgconfig"
+          export C_INCLUDE_PATH="$BREW/include" LIBRARY_PATH="$BREW/lib"
+          export LIQUIDSOAP_BUILD_TARGET=standalone
+          opam pin add -n -y --kind=path "liquidsoap-lang.$VERSION" "$GITHUB_WORKSPACE/src"
+          opam pin add -n -y --kind=path "liquidsoap.$VERSION" "$GITHUB_WORKSPACE/src"
+          opam install -y "$OCAML_FFMPEG" opus lame flac ogg "liquidsoap.$VERSION"
+          liquidsoap --build-config | tee "$RUNNER_TEMP/build-config.txt"
+          for want in "mode *: standalone" "FFmpeg *: yes" "MP3 *: yes" "Opus *: yes" "Flac \(native\) *: yes"; do
+            grep -Eq -- "$want" "$RUNNER_TEMP/build-config.txt" || { echo "build-config lacks: $want" >&2; exit 1; }
+          done
+
+      - name: Save cache
+        if: always() && steps.cache.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /Users/runner/.opam
+            /Users/runner/engine-ffmpeg
+          key: appcuarium-engines-${{ matrix.arch }}-${{ matrix.runner }}-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Bundle
+        run: |
+          set -euo pipefail
+          sw="$OPAMROOT/default"
+          name="liquidsoap-$VERSION-macos-$ARCH"
+          out="$RUNNER_TEMP/bundle/$name"
+          rm -rf "$RUNNER_TEMP/bundle"; mkdir -p "$out/lib"
+          cp "$sw/bin/liquidsoap" "$out/liquidsoap"
+          cp -R "$sw/share/liquidsoap-lang/libs" "$out/libs"
+          cp -R "$sw/share/camomile" "$out/camomile"
+          chmod u+w "$out/liquidsoap"
+          # every library outside the system (FFmpeg's, Homebrew's) copied into lib/ and referred to as
+          # @executable_path/lib/<name>, the libraries' own references to one another rewritten the same way
+          dylibbundler -cd -of -b -x "$out/liquidsoap" -d "$out/lib" -p @executable_path/lib/ \
+            -s "$FFMPEG_PREFIX/lib" -s "$BREW/lib" </dev/null
+          chmod u+w "$out"/lib/*.dylib
+          for f in "$out"/lib/*.dylib "$out/liquidsoap"; do codesign --force --sign - "$f"; done
+          bad=0
+          for f in "$out/liquidsoap" "$out"/lib/*.dylib; do
+            if otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/|@executable_path/|@loader_path/|@rpath/)'; then
+              echo "::error::$f still points outside the bundle (above)"; bad=1
+            fi
+          done
+          [ "$bad" = 0 ]
+          cp "$GITHUB_WORKSPACE/src/COPYING" "$out/LICENSE"
+          {
+            echo "Liquidsoap $VERSION for macOS ($ARCH), built for Appcuarium Streamer."
+            echo
+            echo "Source: https://github.com/$GITHUB_REPOSITORY/tree/$SRC_TAG"
+            echo "Commit: $SRC_SHA (tag $SRC_TAG of https://github.com/$GITHUB_REPOSITORY, a fork of https://github.com/savonet/liquidsoap)"
+            echo "Built by: https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID ($(sw_vers -productName) $(sw_vers -productVersion), $(uname -m))"
+            echo "Build file: https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_WORKFLOW_SHA/.github/workflows/appcuarium-engines.yml"
+            echo
+            echo "Licence: Liquidsoap is free software under the GNU General Public License, version 2 or later (LICENSE)."
+            echo "The bundled libraries keep their own licences: FFmpeg $FFMPEG_VERSION (built with --enable-gpl, so GPL;"
+            echo "source https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz), x264 (GPL), LAME (LGPL), FLAC, libogg, Opus (BSD)."
+            echo
+            echo "FFmpeg configuration:"
+            cat "$FFMPEG_PREFIX/.stamp"
+            echo
+            echo "Homebrew libraries bundled:"
+            brew list --versions opus lame flac libogg x264
+            echo
+            echo "opam packages (OPAMROOT switch 'default'):"
+            opam list --root="$OPAMROOT" --switch=default --installed --columns=name,version
+            echo
+            echo "Build configuration (liquidsoap --build-config):"
+            cat "$RUNNER_TEMP/build-config.txt"
+          } > "$out/SOURCE.txt"
+          ls -la "$out" "$out/lib"
+          du -sh "$out"
+          for f in "$out/liquidsoap" "$out"/lib/*.dylib; do
+            printf '%s minos ' "$(basename "$f")"; otool -l "$f" | awk '/LC_BUILD_VERSION/{b=1} b&&/minos/{print $2; exit}'
+          done
+          cd "$RUNNER_TEMP/bundle"
+          tar -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" | tee "$name.tar.gz.sha256"
+          echo "NAME=$name" >> "$GITHUB_ENV"
+
+      - name: Smoke test (from the archive, unpacked elsewhere, FFmpeg's build folder hidden)
+        run: |
+          set -euo pipefail
+          here="$RUNNER_TEMP/relocated"; rm -rf "$here"; mkdir -p "$here"
+          tar -xzf "$RUNNER_TEMP/bundle/$NAME.tar.gz" -C "$here"
+          mv "$FFMPEG_PREFIX" "$FFMPEG_PREFIX.hidden"
+          trap 'mv "$FFMPEG_PREFIX.hidden" "$FFMPEG_PREFIX"' EXIT
+          bin="$here/$NAME/liquidsoap"
+          work="$RUNNER_TEMP/smoke"; rm -rf "$work"; mkdir -p "$work"; cd "$work"
+          "$bin" --version | tee version.txt
+          if DYLD_PRINT_LIBRARIES=1 "$bin" --version 2>&1 >/dev/null | grep -E '/opt/homebrew|/usr/local|engine-ffmpeg|\.opam'; then
+            echo "::error::the program loaded a library from outside its folder (above)"; exit 1
+          fi
+          echo "libraries loaded:"; DYLD_PRINT_LIBRARIES=1 "$bin" --version 2>&1 >/dev/null | grep -v '/usr/lib/\|/System/' || true
+          echo 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAABlklEQVR4nBXRURVEIQhFUSMYgQhGMAIRiGCEE8EIRiACEYhABCLMG7/ZrMt1jMEcyGAN9kAHNjgDBnfwBj6IQQ5q0IMxJnMikzXZE53Y5EyY3Mmb+CQmOalJzw8IUxBhCVtQwYQjIFzhCS6EkEIJLR9YzIUs1mIvdGGLs2BxF2/hi1jkoha9PrCZG9mszd7oxjZnw+Zu3sY3sclNbXp/QJmKKEvZiiqmHAXlKk9xJZRUSmn9gDENMZaxDTXMOAbGNZ7hRhhplNH2gcM8yGEd9kEPdjgHDvfwDn6IQx7q0OcD/wK/Sr4jv9hfkG/1N/x/Fx44BCQU9Pc94zIvclmXfdGLXc79j9/Lu/glLnmpS98PPOZDHuuxH/qwx3n/5ffxHv6IRz7q0e8DznTEWc521DHn+D/KdZ7jTjjplNP+gWAGEqxgBxpYcOIf/AYv8CCCDCro+EAyE0lWshNNLDn5P/MmL/Ekkkwq6fxAMQspVrELLaw49S/lFq/wIoosquj6QDMbaVazG22sOf2v8Dav8SaabKrp5geIAnAQEbP2+wAAAABJRU5ErkJggg==' | base64 -D -o smoke.png
+          cat > smoke.liq <<'LIQ'
+          # 10 seconds of a sine, written to files through every encoder the radio relies on
+          settings.log.stdout.set(true)
+          settings.log.file.set(false)
+          settings.log.level.set(3)
+          a = sine(440.)
+          output.file(fallible=false, %wav, "smoke.wav", a)
+          output.file(fallible=false, %mp3(bitrate=128), "smoke.mp3", a)
+          output.file(fallible=false, %flac, "smoke.flac", a)
+          output.file(fallible=false, %opus(samplerate=48000), "smoke.opus", a)
+          output.file(fallible=false, %ffmpeg(format="ogg", %audio(codec="libopus", samplerate=48000, channels=2)), "smoke-ffopus.ogg", a)
+          # a picture decoded by FFmpeg, encoded with libx264 and AAC into FLV, as the radio sends over RTMP
+          v = image(width=320, height=240, "smoke.png")
+          v = video.add_image(x=10, y=10, file="smoke.png", v)
+          av = source.mux.audio(audio=sine(440.), v)
+          output.file(fallible=true,
+            %ffmpeg(format="flv",
+              %audio(codec="aac", samplerate=44100, channels=2, b="128k"),
+              %video(codec="libx264", preset="veryfast", tune="zerolatency", pixel_format="yuv420p", b="500k", g=60, r=30)),
+            "smoke.flv", av)
+          thread.run(delay=10., fun () -> begin log.important("smoke: 10 seconds, stopping"); shutdown() end)
+          LIQ
+          start=$(date +%s)
+          "$bin" smoke.liq 2>&1 | tee smoke.log | tail -40
+          echo "ran $(( $(date +%s) - start ))s"
+          ls -l
+          for f in smoke.wav smoke.mp3 smoke.flac smoke.opus smoke-ffopus.ogg smoke.flv; do
+            [ -s "$f" ] || { echo "::error::$f is missing or empty"; exit 1; }
+          done
+          wav=$(stat -f %z smoke.wav)
+          [ "$wav" -gt 1500000 ] || { echo "::error::smoke.wav holds less than ~9 s ($wav bytes)"; exit 1; }
+          {
+            echo "### $NAME"; echo '```'; cat version.txt; echo; ls -l; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: |
+            ${{ runner.temp }}/bundle/${{ env.NAME }}.tar.gz
+            ${{ runner.temp }}/bundle/${{ env.NAME }}.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "$REL" --repo "$GITHUB_REPOSITORY" --clobber \
+            "$RUNNER_TEMP/bundle/$NAME.tar.gz" "$RUNNER_TEMP/bundle/$NAME.tar.gz.sha256"
+
+  republish:
+    name: republish
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      UP: ${{ needs.release.outputs.upstream_tag }}
+      REL: ${{ needs.release.outputs.release_tag }}
+      VERSION: ${{ needs.release.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Upstream packages of ${{ needs.release.outputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p up; cd up
+          gh release download "$UP" --repo savonet/liquidsoap \
+            -p '*.deb' -p '*.rpm' -p '*.apk' -p '*win64.zip' -p '*win64.config'
+          rm -f ./*dbgsym*
+          ls -l
+          ls ./*_amd64.deb ./*_arm64.deb ./*.apk ./*win64.zip >/dev/null
+      - name: NOTICE and SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd up
+          zip="$(ls ./*win64.zip | head -1)"
+          ffconf="$(for d in $(unzip -Z1 "$zip" | grep -iE 'avutil[^/]*\.dll$'); do unzip -p "$zip" "$d" | strings | grep -m1 -- '--enable-' ; done | head -1 || true)"
+          echo "FFmpeg in the Windows zip was configured with: $ffconf"
+          {
+            echo "Appcuarium Streamer engines: Liquidsoap $VERSION, release $REL of https://github.com/$GITHUB_REPOSITORY"
+            echo
+            echo "The .deb (Debian and Ubuntu, amd64 and arm64), .rpm (when upstream ships one), .apk (Alpine) and Windows"
+            echo ".zip files here are savonet's own packages of $UP, unchanged, taken from"
+            echo "https://github.com/savonet/liquidsoap/releases/tag/$UP ; SHA256SUMS holds their checksums."
+            echo
+            echo "WINDOWS: the FFmpeg inside $(basename "$zip") is built with non-free codecs, so that zip may not be"
+            echo "redistributed as part of another product. Streamer must NOT bundle it until it is rebuilt with an"
+            echo "FFmpeg that has no non-free parts."
+            case "$ffconf" in
+              *enable-nonfree*) echo "(Checked: its FFmpeg configuration below contains --enable-nonfree.)" ;;
+            esac
+            echo
+            echo "Its FFmpeg's configuration, as read from its avutil DLL:"
+            echo "${ffconf:-(not found in the zip)}"
+            echo
+            echo "Liquidsoap is free software under the GNU GPL, version 2 or later; its source is"
+            echo "https://github.com/savonet/liquidsoap/tree/$UP and https://github.com/$GITHUB_REPOSITORY ."
+          } > NOTICE.txt
+          sha256sum -- * | grep -v ' SHA256SUMS$' > ../SHA256SUMS; mv ../SHA256SUMS SHA256SUMS
+          cat NOTICE.txt; cat SHA256SUMS
+          { echo '### republished'; echo '```'; ls -l; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Release assets
+        run: |
+          set -euo pipefail
+          gh release upload "$REL" --repo "$GITHUB_REPOSITORY" --clobber up/*
