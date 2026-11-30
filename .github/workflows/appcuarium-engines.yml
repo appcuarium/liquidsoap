@@ -3,7 +3,10 @@
 # same version published again next to them. Everything lands on one release of this fork, appcuarium-<tag>.
 #
 #   gh workflow run appcuarium-engines.yml -f tag=v2.3.3     builds the fork's tag v2.3.3 into release appcuarium-v2.3.3
-#   git push origin appcuarium-v2.3.3                         builds that tag itself into release appcuarium-v2.3.3
+#                                                             (tag appcuarium-v2.3.3 pushed first, on the same commit)
+#   git push origin appcuarium-v2.3.3                         builds that tag itself into release appcuarium-v2.3.3,
+#                                                             when the tagged commit carries this file (GitHub reads a
+#                                                             tag push's workflows from the tagged commit)
 #
 # The macOS steps are the native build's (FFmpeg 7.1.1 built for the engine, Liquidsoap through opam in standalone
 # mode, the program and its libraries bundled relocatably), with libx264 added, since the radio encodes with it.
@@ -79,8 +82,18 @@ jobs:
           - The .deb, .apk and Windows .zip files: savonet's own packages of $UP, unchanged, from https://github.com/savonet/liquidsoap/releases/tag/$UP; SHA256SUMS lists their checksums; read NOTICE.txt about the Windows .zip.
 
           Liquidsoap is free software under the GNU GPL version 2 or later; its source is this repository at $SRC."
-            gh release create "$REL" --repo "$GITHUB_REPOSITORY" --target "$SHA" \
-              --title "Streamer engines: Liquidsoap $VERSION" --notes "$notes"
+            # the workflow's own token may not create a tag on a commit whose workflow files differ from main's
+            # (GitHub asks for the "workflows" permission it never has): the release's tag is pushed by the owner,
+            #   git tag appcuarium-v2.3.3 v2.3.3 && git push origin appcuarium-v2.3.3
+            # and only the release is made here
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$REL" >/dev/null 2>&1; then
+              gh release create "$REL" --repo "$GITHUB_REPOSITORY" --verify-tag \
+                --title "Streamer engines: Liquidsoap $VERSION" --notes "$notes"
+            elif ! gh release create "$REL" --repo "$GITHUB_REPOSITORY" --target "$SHA" \
+                --title "Streamer engines: Liquidsoap $VERSION" --notes "$notes"; then
+              echo "::error::tag $REL is missing and this token cannot create it: push it first (git tag $REL $SRC && git push origin $REL)"
+              exit 1
+            fi
           fi
 
   macos:
