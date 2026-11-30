@@ -170,10 +170,10 @@ jobs:
             --enable-libopus --enable-libx264
             --disable-everything
             --enable-encoder=libx264,h264_videotoolbox,aac,libopus,png,mjpeg,pcm_s16le
-            --enable-decoder=mp3,mp3float,flac,aac,aac_fixed,alac,vorbis,opus,libopus,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be,png,mjpeg,webp,gif,bmp,h264
+            --enable-decoder=mp3,mp3float,flac,aac,aac_fixed,alac,vorbis,opus,libopus,pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le,pcm_s16be,pcm_s24be,png,mjpeg,webp,gif,bmp
             --enable-demuxer=mp3,flac,aac,mov,ogg,wav,aiff,image2,png_pipe,jpeg_pipe,webp_pipe,gif_pipe,bmp_pipe,gif,matroska,flv,rtsp,rtp,sdp
             --enable-muxer=flv,rtsp,rtp,mp4,mov,matroska,null,image2,wav,adts,ogg,opus
-            --enable-parser=mpegaudio,flac,aac,opus,vorbis,png,mjpeg,webp,gif,bmp,h264
+            --enable-parser=mpegaudio,flac,aac,opus,vorbis,png,mjpeg,webp,gif,bmp
             --enable-protocol=file,pipe,rtmp,rtmps,tcp,udp,rtp,tls,http,https
             --enable-bsf=aac_adtstoasc,h264_mp4toannexb,extract_extradata
             --enable-filter=aresample,scale,format,null,anull,aformat,volume,setpts,asetpts,fps,buffer,buffersink,abuffer,abuffersink
@@ -379,7 +379,9 @@ jobs:
           set -euo pipefail
           cd up
           zip="$(ls ./*win64.zip | head -1)"
-          ffconf="$(for d in $(unzip -Z1 "$zip" | grep -iE 'avutil[^/]*\.dll$'); do unzip -p "$zip" "$d" | strings | grep -m1 -- '--enable-' ; done | head -1 || true)"
+          # FFmpeg is linked statically into liquidsoap.exe (or sits in an avutil DLL): its configure line is in there
+          ffconf="$(for d in $(unzip -Z1 "$zip" | grep -iE '(liquidsoap\.exe|avutil[^/]*\.dll)$'); do
+            unzip -p "$zip" "$d" | strings -n 20 | grep -m1 -- '--target-os=\|--enable-gpl'; done | head -1 || true)"
           echo "FFmpeg in the Windows zip was configured with: $ffconf"
           {
             echo "Appcuarium Streamer engines: Liquidsoap $VERSION, release $REL of https://github.com/$GITHUB_REPOSITORY"
@@ -395,7 +397,7 @@ jobs:
               *enable-nonfree*) echo "(Checked: its FFmpeg configuration below contains --enable-nonfree.)" ;;
             esac
             echo
-            echo "Its FFmpeg's configuration, as read from its avutil DLL:"
+            echo "Its FFmpeg's configuration, as read from the zip's program:"
             echo "${ffconf:-(not found in the zip)}"
             echo
             echo "Liquidsoap is free software under the GNU GPL, version 2 or later; its source is"
