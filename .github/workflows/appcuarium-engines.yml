@@ -123,6 +123,7 @@ jobs:
       FFMPEG_PREFIX: /Users/runner/engine-ffmpeg
       OPAMYES: "1"
       OPAMCOLOR: never
+      OPAMASSUMEDEPEXTS: "1"
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
@@ -139,9 +140,9 @@ jobs:
           # a Homebrew FFmpeg would put its own headers in the compiler's way
           brew uninstall --ignore-dependencies ffmpeg 2>/dev/null || true
           command -v pkg-config >/dev/null || brew install pkgconf
-          brew install opam nasm opus lame flac libogg x264 dylibbundler
+          brew install opam nasm coreutils opus lame flac libogg x264
           echo "BREW=$(brew --prefix)" >> "$GITHUB_ENV"
-          brew list --versions opam opus lame flac libogg x264 dylibbundler
+          brew list --versions opam opus lame flac libogg x264
           sw_vers; uname -m; sysctl -n hw.ncpu
 
       - name: Cache (opam switch, FFmpeg)
@@ -213,7 +214,8 @@ jobs:
           export LIQUIDSOAP_BUILD_TARGET=standalone
           opam pin add -n -y --kind=path "liquidsoap-lang.$VERSION" "$GITHUB_WORKSPACE/src"
           opam pin add -n -y --kind=path "liquidsoap.$VERSION" "$GITHUB_WORKSPACE/src"
-          opam install -y "$OCAML_FFMPEG" opus lame flac ogg "liquidsoap.$VERSION"
+          # the system libraries come from Homebrew (above); opam is not to look for them or install any
+          opam install -y --assume-depexts "$OCAML_FFMPEG" opus lame flac ogg "liquidsoap.$VERSION"
           liquidsoap --build-config | tee "$RUNNER_TEMP/build-config.txt"
           for want in "mode *: standalone" "FFmpeg *: yes" "MP3 *: yes" "Opus *: yes" "Flac \(native\) *: yes"; do
             grep -Eq -- "$want" "$RUNNER_TEMP/build-config.txt" || { echo "build-config lacks: $want" >&2; exit 1; }
@@ -240,11 +242,39 @@ jobs:
           cp -R "$sw/share/liquidsoap-lang/libs" "$out/libs"
           cp -R "$sw/share/camomile" "$out/camomile"
           chmod u+w "$out/liquidsoap"
-          # every library outside the system (FFmpeg's, Homebrew's) copied into lib/ and referred to as
-          # @executable_path/lib/<name>, the libraries' own references to one another rewritten the same way
-          dylibbundler -cd -of -b -x "$out/liquidsoap" -d "$out/lib" -p @executable_path/lib/ \
-            -s "$FFMPEG_PREFIX/lib" -s "$BREW/lib" </dev/null
-          chmod u+w "$out"/lib/*.dylib
+          # as engine/mac/bundle.sh does, generalised: every library outside the system (FFmpeg's, Homebrew's, and
+          # theirs in turn) copied into lib/ and named @rpath/<name>; the program finds them through its rpath
+          # @executable_path/lib, each library through @loader_path; every changed file signed again (ad hoc)
+          resolve() {  # a library reference -> the file it names
+            case "$1" in
+              @rpath/*|@loader_path/*|@executable_path/*)
+                for d in "$FFMPEG_PREFIX/lib" "$BREW/lib"; do
+                  [ -e "$d/$(basename "$1")" ] && { echo "$d/$(basename "$1")"; return; }
+                done; echo "" ;;
+              *) echo "$1" ;;
+            esac
+          }
+          queue=("$out/liquidsoap"); done_list=" "
+          while [ "${#queue[@]}" -gt 0 ]; do
+            f="${queue[0]}"; queue=("${queue[@]:1}")
+            case "$done_list" in *" $f "*) continue ;; esac
+            done_list="$done_list$f "
+            while read -r dep; do
+              case "$dep" in /usr/lib/*|/System/*|"") continue ;; esac
+              base="$(basename "$dep")"
+              [ "$base" = "$(basename "$f")" ] && continue   # a library's own name
+              if [ ! -e "$out/lib/$base" ]; then
+                src="$(resolve "$dep")"
+                [ -n "$src" ] && [ -e "$src" ] || { echo "::error::$f needs $dep, not found"; exit 1; }
+                cp -L "$src" "$out/lib/$base"; chmod u+w "$out/lib/$base"
+                install_name_tool -id "@rpath/$base" "$out/lib/$base"
+                install_name_tool -add_rpath @loader_path "$out/lib/$base" 2>/dev/null || true
+                queue+=("$out/lib/$base")
+              fi
+              case "$dep" in "@rpath/$base") ;; *) install_name_tool -change "$dep" "@rpath/$base" "$f" ;; esac
+            done < <(otool -L "$f" | tail -n +2 | awk '{print $1}')
+          done
+          install_name_tool -add_rpath @executable_path/lib "$out/liquidsoap"
           for f in "$out"/lib/*.dylib "$out/liquidsoap"; do codesign --force --sign - "$f"; done
           bad=0
           for f in "$out/liquidsoap" "$out"/lib/*.dylib; do
@@ -273,7 +303,7 @@ jobs:
             brew list --versions opus lame flac libogg x264
             echo
             echo "opam packages (OPAMROOT switch 'default'):"
-            opam list --root="$OPAMROOT" --switch=default --installed --columns=name,version
+            opam list --root="$OPAMROOT" --switch=default --installed --columns=name,version || true
             echo
             echo "Build configuration (liquidsoap --build-config):"
             cat "$RUNNER_TEMP/build-config.txt"
@@ -301,8 +331,9 @@ jobs:
           if DYLD_PRINT_LIBRARIES=1 "$bin" --version 2>&1 >/dev/null | grep -E '/opt/homebrew|/usr/local|engine-ffmpeg|\.opam'; then
             echo "::error::the program loaded a library from outside its folder (above)"; exit 1
           fi
-          echo "libraries loaded:"; DYLD_PRINT_LIBRARIES=1 "$bin" --version 2>&1 >/dev/null | grep -v '/usr/lib/\|/System/' || true
-          echo 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAABlklEQVR4nBXRURVEIQhFUSMYgQhGMAIRiGCEE8EIRiACEYhABCLMG7/ZrMt1jMEcyGAN9kAHNjgDBnfwBj6IQQ5q0IMxJnMikzXZE53Y5EyY3Mmb+CQmOalJzw8IUxBhCVtQwYQjIFzhCS6EkEIJLR9YzIUs1mIvdGGLs2BxF2/hi1jkoha9PrCZG9mszd7oxjZnw+Zu3sY3sclNbXp/QJmKKEvZiiqmHAXlKk9xJZRUSmn9gDENMZaxDTXMOAbGNZ7hRhhplNH2gcM8yGEd9kEPdjgHDvfwDn6IQx7q0OcD/wK/Sr4jv9hfkG/1N/x/Fx44BCQU9Pc94zIvclmXfdGLXc79j9/Lu/glLnmpS98PPOZDHuuxH/qwx3n/5ffxHv6IRz7q0e8DznTEWc521DHn+D/KdZ7jTjjplNP+gWAGEqxgBxpYcOIf/AYv8CCCDCro+EAyE0lWshNNLDn5P/MmL/Ekkkwq6fxAMQspVrELLaw49S/lFq/wIoosquj6QDMbaVazG22sOf2v8Dav8SaabKrp5geIAnAQEbP2+wAAAABJRU5ErkJggg==' | base64 -D -o smoke.png
+          echo "libraries loaded from the engine's own folder:"
+          DYLD_PRINT_LIBRARIES=1 "$bin" --version 2>&1 >/dev/null | grep -F "$here" || true
+          echo 'iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAABlklEQVR4nBXRURVEIQhFUSMYgQhGMAIRiGCEE8EIRiACEYhABCLMG7/ZrMt1jMEcyGAN9kAHNjgDBnfwBj6IQQ5q0IMxJnMikzXZE53Y5EyY3Mmb+CQmOalJzw8IUxBhCVtQwYQjIFzhCS6EkEIJLR9YzIUs1mIvdGGLs2BxF2/hi1jkoha9PrCZG9mszd7oxjZnw+Zu3sY3sclNbXp/QJmKKEvZiiqmHAXlKk9xJZRUSmn9gDENMZaxDTXMOAbGNZ7hRhhplNH2gcM8yGEd9kEPdjgHDvfwDn6IQx7q0OcD/wK/Sr4jv9hfkG/1N/x/Fx44BCQU9Pc94zIvclmXfdGLXc79j9/Lu/glLnmpS98PPOZDHuuxH/qwx3n/5ffxHv6IRz7q0e8DznTEWc521DHn+D/KdZ7jTjjplNP+gWAGEqxgBxpYcOIf/AYv8CCCDCro+EAyE0lWshNNLDn5P/MmL/Ekkkwq6fxAMQspVrELLaw49S/lFq/wIoosquj6QDMbaVazG22sOf2v8Dav8SaabKrp5geIAnAQEbP2+wAAAABJRU5ErkJggg==' | base64 --decode > smoke.png
           cat > smoke.liq <<'LIQ'
           # 10 seconds of a sine, written to files through every encoder the radio relies on
           settings.log.stdout.set(true)
