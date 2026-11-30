@@ -215,7 +215,9 @@ jobs:
           opam pin add -n -y --kind=path "liquidsoap-lang.$VERSION" "$GITHUB_WORKSPACE/src"
           opam pin add -n -y --kind=path "liquidsoap.$VERSION" "$GITHUB_WORKSPACE/src"
           # the system libraries come from Homebrew (above); opam is not to look for them or install any
-          opam install -y --assume-depexts "$OCAML_FFMPEG" opus lame flac ogg "liquidsoap.$VERSION"
+          # camomile and mm at the versions Liquidsoap 2.3.3 was made with (the native build's): their later
+          # releases (camomile 2.1.0, mm 0.8.7) change interfaces it uses, and it no longer compiles
+          opam install -y --assume-depexts "$OCAML_FFMPEG" camomile.2.0.0 mm.0.8.6 opus lame flac ogg "liquidsoap.$VERSION"
           liquidsoap --build-config | tee "$RUNNER_TEMP/build-config.txt"
           for want in "mode *: standalone" "FFmpeg *: yes" "MP3 *: yes" "Opus *: yes" "Flac \(native\) *: yes"; do
             grep -Eq -- "$want" "$RUNNER_TEMP/build-config.txt" || { echo "build-config lacks: $want" >&2; exit 1; }
